@@ -14,7 +14,7 @@ ENV PYTHONUNBUFFERED=1 \
 # (torch 2.6.0 already provided by the base image).
 RUN pip install --no-cache-dir \
     "diffusers>=0.37.0" \
-    "transformers>=4.57.0" \
+    "transformers>=4.57.0,<5.0.0" \
     "accelerate>=1.1.0" \
     "safetensors>=0.4.5" \
     "Pillow>=10.4.0"
