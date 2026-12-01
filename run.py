@@ -1,0 +1,269 @@
+# SaladCloud worker for the Z-Image Turbo realistic-photo pipeline.
+#
+# Port of ~/workspace/modal-zimage/modal_zimage.py with the Modal SDK removed.
+# Settled production spec is preserved exactly:
+# - Model: dimitribarbot/Z-Image-Turbo-BF16, torch_dtype=bfloat16
+#   (float16 is unusable for Z-Image: NaN latents, pure-black output).
+# - Offload: none (whole model on the 24GB GPU).
+# - 768x1024 default, 9 steps, guidance_scale 0.0, NO negative prompt
+#   (Turbo is distilled and ignores negatives).
+# - VAE slicing + tiling on (1152x1536 VAE-decode OOM fix).
+# - Delivery: Telegram sendPhoto via urllib; credentials come from the
+#   BOT_TOKEN / CHAT_ID environment variables only, never logged.
+#
+# Configuration is via environment variables (set in the Salad Portal
+# under Environment Variables):
+#   PHASE=smoke|full        default smoke (512x768, 1 image, seed 1001)
+#   PROMPT=<text>           single prompt rendered once per seed
+#   PROMPTS_JSON=<json list> per-image prompts, paired with seeds by index
+#   SEEDS=1001,1002,...     default [1001, 1002, 1003] in full phase
+#   WIDTH / HEIGHT          full-phase size, default 768x1024
+#   MODEL_REPO              default dimitribarbot/Z-Image-Turbo-BF16
+#   STEPS                   default 9
+#   BOT_TOKEN / CHAT_ID     Telegram delivery (optional; skipped if unset)
+#   EXIT_AFTER_DONE=1       exit after DONE instead of sleeping
+#
+# After DONE the process sleeps (DONE_SLEEP) instead of exiting, so the
+# Salad replica does not restart-loop and re-send the same images.
+# Stop the container group from the Portal to end billing.
+
+import json
+import os
+import time
+import traceback
+import urllib.request
+import uuid
+from pathlib import Path
+
+MODEL_REPO_DEFAULT = "dimitribarbot/Z-Image-Turbo-BF16"
+SMOKE_PROMPT = (
+    "Photorealistic candid photo of a 28-year-old Japanese woman sitting "
+    "by a cafe window, natural makeup, clean made-up SNS-polished skin "
+    "with faint visible texture and a slight matte feel, soft window "
+    "light on her face, looking directly at the camera"
+)
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+def _telegram_send(token, chat_id, path, caption):
+    """Send one image via Telegram (urllib multipart, no deps).
+
+    Token/chat id are never printed. Failures are logged, never fatal.
+    """
+    if not token or not chat_id:
+        print("TG_SKIP: secret values missing")
+        return False
+    try:
+        boundary = uuid.uuid4().hex
+        body = b""
+
+        def field(n, v):
+            return (
+                f"--{boundary}\r\nContent-Disposition: form-data; "
+                f'name="{n}"\r\n\r\n{v}\r\n'
+            ).encode()
+
+        body += field("chat_id", chat_id)
+        body += field("caption", caption)
+        body += (
+            f"--{boundary}\r\nContent-Disposition: form-data; "
+            f'name="photo"; filename="{path.name}"\r\n'
+            "Content-Type: image/png\r\n\r\n"
+        ).encode()
+        body += path.read_bytes() + b"\r\n"
+        body += f"--{boundary}--\r\n".encode()
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendPhoto",
+            data=body,
+            method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        with urllib.request.urlopen(req, timeout=180) as r:
+            print("UPLOAD_TELEGRAM:", r.status, path.name)
+            return True
+    except Exception:
+        print("UPLOAD_TELEGRAM_FAIL:", path.name)
+        traceback.print_exc()
+        return False
+
+
+def main():
+    import torch
+    from diffusers import ZImagePipeline
+    from PIL import ImageStat, PngImagePlugin
+
+    phase = (os.environ.get("PHASE") or "smoke").strip().lower()
+    repo = os.environ.get("MODEL_REPO") or MODEL_REPO_DEFAULT
+    steps = _env_int("STEPS", 9)
+    guidance = 0.0
+
+    tg_token = (os.environ.get("BOT_TOKEN") or "").strip()
+    tg_chat = (os.environ.get("CHAT_ID") or "").strip()
+    print("TG_SECRET_PROBE:", "ok" if (tg_token and tg_chat) else "missing")
+    print("PHASE:", phase)
+
+    # Job list: PROMPTS_JSON pairs with seeds by index; otherwise the
+    # single PROMPT is rendered once per seed.
+    prompts = []
+    raw_list = os.environ.get("PROMPTS_JSON") or ""
+    if raw_list.strip():
+        try:
+            prompts = [str(p) for p in json.loads(raw_list) if str(p).strip()]
+        except Exception:
+            print("PROMPTS_JSON: parse failed, falling back to PROMPT")
+    if not prompts:
+        single = os.environ.get("PROMPT") or (SMOKE_PROMPT if phase == "smoke" else "")
+        prompts = [single] if single.strip() else []
+
+    seeds_raw = os.environ.get("SEEDS") or ""
+    seeds = []
+    for part in seeds_raw.split(","):
+        part = part.strip()
+        if part:
+            try:
+                seeds.append(int(part))
+            except ValueError:
+                pass
+
+    if phase == "smoke":
+        width, height = 512, 768
+        seeds = seeds[:1] or [1001]
+        prompts = prompts[:1]
+    else:
+        width = _env_int("WIDTH", 768)
+        height = _env_int("HEIGHT", 1024)
+        if not seeds:
+            seeds = [1001, 1002, 1003]
+
+    if not prompts:
+        print("NO_JOBS: no prompt configured")
+        return
+
+    if len(prompts) == 1 and len(seeds) > 1:
+        jobs = [(prompts[0], s) for s in seeds]
+    else:
+        jobs = [
+            (p, seeds[i] if i < len(seeds) else 1001 + i)
+            for i, p in enumerate(prompts)
+        ]
+    print(f"JOBS: {len(jobs)} | SIZE: {width}x{height}")
+
+    # Load the pipeline once (with one retry, as in the Modal port).
+    pipe = None
+    last_err = None
+    for attempt in (1, 2):
+        try:
+            t0 = time.time()
+            pipe = ZImagePipeline.from_pretrained(
+                repo,
+                torch_dtype=torch.bfloat16,
+                low_cpu_mem_usage=True,
+            )
+            print(f"LOAD_OK: {repo} in {time.time() - t0:.0f}s")
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+            print(f"LOAD_RETRY attempt {attempt} failed: {type(e).__name__}")
+            time.sleep(20)
+    if pipe is None:
+        raise RuntimeError(f"load failed twice for {repo}: {last_err}")
+
+    pipe.to("cuda")
+    print("OFFLOAD_MODE: none")
+    try:
+        print("VRAM_TOTAL_GB:", round(torch.cuda.get_device_properties(0).total_memory / 2**30, 2))
+        print("GPU_NAME:", torch.cuda.get_device_name(0))
+    except Exception:
+        pass
+    try:
+        pipe.vae.enable_slicing()
+        pipe.vae.enable_tiling()
+        print("VAE_TILING: on")
+    except Exception:
+        print("VAE_TILING: unavailable")
+
+    out_dir = Path("/tmp/zimage_out")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    results = []
+    for prompt_text, seed in jobs:
+        t0 = time.time()
+        gen = torch.Generator("cuda").manual_seed(seed)
+        kwargs = dict(
+            prompt=prompt_text,
+            height=height,
+            width=width,
+            num_inference_steps=steps,
+            guidance_scale=guidance,
+            generator=gen,
+        )
+
+        def _latent_probe(pipe_obj, step_idx, timestep, cb_kwargs, _steps=steps):
+            try:
+                if step_idx == _steps - 1 and "latents" in cb_kwargs:
+                    lat = cb_kwargs["latents"]
+                    print(
+                        "LATENT_FINAL: finite="
+                        f"{bool(torch.isfinite(lat).all())} "
+                        f"absmax={float(lat.abs().max()):.2f}"
+                    )
+            except Exception:
+                pass
+            return cb_kwargs
+
+        kwargs["callback_on_step_end"] = _latent_probe
+        img = pipe(**kwargs).images[0]
+        elapsed = time.time() - t0
+
+        try:
+            st = ImageStat.Stat(img.convert("L"))
+            mean, std = float(st.mean[0]), float(st.stddev[0])
+            print(f"IMG_STATS: mean={mean:.1f} std={std:.1f}")
+        except Exception:
+            mean, std = -1.0, -1.0
+
+        try:
+            print("VRAM_PEAK_GB:", round(torch.cuda.max_memory_allocated() / 2**30, 2))
+        except Exception:
+            pass
+
+        name = f"zimg_turbo_seed{seed}.png"
+        path = out_dir / name
+        meta = PngImagePlugin.PngInfo()
+        meta.add_text("prompt", prompt_text)
+        meta.add_text("seed", str(seed))
+        meta.add_text("model", repo)
+        meta.add_text("steps", str(steps))
+        meta.add_text("guidance", str(guidance))
+        img.save(path, pnginfo=meta)
+        print(f"SAVED: {name} elapsed={elapsed:.0f}s")
+
+        caption = (
+            f"{'SMOKE ' if phase == 'smoke' else ''}"
+            f"Z-Image turbo (Salad) | seed {seed} | "
+            f"{steps} steps | {elapsed:.0f}s"
+        )
+        sent = _telegram_send(tg_token, tg_chat, path, caption)
+        results.append({"file": name, "seed": seed, "telegram": sent})
+
+    print("DONE:", [r["file"] for r in results])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        print("FATAL:")
+        traceback.print_exc()
+    if os.environ.get("EXIT_AFTER_DONE") == "1":
+        raise SystemExit(0)
+    print("DONE_SLEEP: work finished; stop the container group to end billing")
+    while True:
+        time.sleep(3600)
