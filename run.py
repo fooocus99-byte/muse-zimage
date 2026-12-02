@@ -171,6 +171,10 @@ def main():
         except Exception as e:
             last_err = e
             print(f"LOAD_RETRY attempt {attempt} failed: {type(e).__name__}")
+            # Full traceback: without this, Salad logs show only the
+            # outer RuntimeError and the failing frame is lost (this is
+            # why runs 1 and 3 never revealed where the TypeError came from).
+            traceback.print_exc()
             time.sleep(20)
     if pipe is None:
         raise RuntimeError(f"load failed twice for {repo}: {last_err}")
