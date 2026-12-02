@@ -93,6 +93,36 @@ def _telegram_send(token, chat_id, path, caption):
         return False
 
 
+def _telegram_text(token, chat_id, text):
+    """Send a plain-text message via Telegram, chunked to the 4096 limit.
+
+    Used to report full tracebacks: Salad's log export has repeatedly
+    dropped the inner load traceback lines, while Telegram delivery is
+    already proven in this worker. Failures are logged, never fatal.
+    """
+    if not token or not chat_id:
+        print("TG_TEXT_SKIP: secret values missing")
+        return False
+    ok = True
+    for i in range(0, len(text), 3500):
+        chunk = text[i:i + 3500]
+        try:
+            body = json.dumps({"chat_id": chat_id, "text": chunk}).encode()
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data=body,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=60) as r:
+                print("TG_TEXT:", r.status, f"chunk@{i}")
+        except Exception:
+            ok = False
+            print("TG_TEXT_FAIL:", f"chunk@{i}")
+            traceback.print_exc()
+    return ok
+
+
 def main():
     import torch
     from diffusers import ZImagePipeline
@@ -107,6 +137,11 @@ def main():
     tg_chat = (os.environ.get("CHAT_ID") or "").strip()
     print("TG_SECRET_PROBE:", "ok" if (tg_token and tg_chat) else "missing")
     print("PHASE:", phase)
+    try:
+        import diffusers as _d, transformers as _t, huggingface_hub as _h
+        print(f"VERSIONS: diffusers {_d.__version__} | transformers {_t.__version__} | hub {_h.__version__}")
+    except Exception:
+        print("VERSIONS: unavailable")
 
     # Job list: PROMPTS_JSON pairs with seeds by index; otherwise the
     # single PROMPT is rendered once per seed.
@@ -160,6 +195,14 @@ def main():
     for attempt in (1, 2):
         try:
             t0 = time.time()
+            # Pre-download serially-ish (2 workers) before loading: every
+            # Salad failure so far died mid-"Fetching 18 files" under the
+            # default parallel download, and separating download from load
+            # shows which phase a traceback belongs to.
+            from huggingface_hub import snapshot_download
+            snapshot_download(repo, max_workers=2)
+            print(f"SNAPSHOT_OK: {repo} in {time.time() - t0:.0f}s")
+            t0 = time.time()
             pipe = ZImagePipeline.from_pretrained(
                 repo,
                 torch_dtype=torch.bfloat16,
@@ -175,6 +218,10 @@ def main():
             # outer RuntimeError and the failing frame is lost (this is
             # why runs 1 and 3 never revealed where the TypeError came from).
             traceback.print_exc()
+            _telegram_text(
+                tg_token, tg_chat,
+                f"LOAD_RETRY attempt {attempt} traceback:\n" + traceback.format_exc(),
+            )
             time.sleep(20)
     if pipe is None:
         raise RuntimeError(f"load failed twice for {repo}: {last_err}")
@@ -266,6 +313,11 @@ if __name__ == "__main__":
     except Exception:
         print("FATAL:")
         traceback.print_exc()
+        _telegram_text(
+            (os.environ.get("BOT_TOKEN") or "").strip(),
+            (os.environ.get("CHAT_ID") or "").strip(),
+            "FATAL traceback:\n" + traceback.format_exc(),
+        )
     if os.environ.get("EXIT_AFTER_DONE") == "1":
         raise SystemExit(0)
     print("DONE_SLEEP: work finished; stop the container group to end billing")
