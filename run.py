@@ -22,11 +22,22 @@
 #   STEPS                   default 9
 #   BOT_TOKEN / CHAT_ID     Telegram delivery (optional; skipped if unset)
 #   EXIT_AFTER_DONE=1       exit after DONE instead of sleeping
+#   SALAD_API_KEY           Salad API key for self-stop (portal-only secret)
+#   SALAD_ORG               default fooocus99
+#   SALAD_PROJECT           default default
+#   SALAD_GROUP             default muse-zimage001
 #
-# After DONE the process sleeps (DONE_SLEEP) instead of exiting, so the
-# Salad replica does not restart-loop and re-send the same images.
-# Stop the container group from the Portal to end billing.
+# Self-stop (candidate B, approved 2026-12-01, ordered 2026-12-04): when
+# SALAD_API_KEY is set, after DONE (or after a FATAL) the worker POSTs to
+# the Salad API stop endpoint for its own container group and exits, so
+# billing ends without a manual Portal stop. Verified against the
+# official SDK: POST /api/public/organizations/{org}/projects/{project}
+# /containers/{group}/stop, header "Salad-Api-Key", success = 202.
+# Without a key (or if the stop call fails) it falls back to DONE_SLEEP:
+# the process sleeps instead of exiting, so the Salad replica does not
+# restart-loop and re-send the same images; stop the group manually.
 
+import functools
 import json
 import os
 import time
@@ -34,6 +45,8 @@ import traceback
 import urllib.request
 import uuid
 from pathlib import Path
+
+print = functools.partial(print, flush=True)
 
 MODEL_REPO_DEFAULT = "dimitribarbot/Z-Image-Turbo-BF16"
 SMOKE_PROMPT = (
@@ -121,6 +134,40 @@ def _telegram_text(token, chat_id, text):
             print("TG_TEXT_FAIL:", f"chunk@{i}")
             traceback.print_exc()
     return ok
+
+
+def _salad_self_stop():
+    """Stop this worker's own container group via the Salad API.
+
+    Returns True only when the API accepted the stop (HTTP 202).
+    The key value is never printed. Any failure returns False and the
+    caller falls back to DONE_SLEEP plus a Telegram warning.
+    """
+    key = (os.environ.get("SALAD_API_KEY") or "").strip()
+    if not key:
+        print("SELF_STOP: skipped (SALAD_API_KEY not set)")
+        return False
+    org = (os.environ.get("SALAD_ORG") or "fooocus99").strip()
+    project = (os.environ.get("SALAD_PROJECT") or "default").strip()
+    group = (os.environ.get("SALAD_GROUP") or "muse-zimage001").strip()
+    url = (
+        "https://api.salad.com/api/public/organizations/"
+        f"{org}/projects/{project}/containers/{group}/stop"
+    )
+    try:
+        req = urllib.request.Request(
+            url,
+            data=b"",
+            method="POST",
+            headers={"Salad-Api-Key": key, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=60) as r:
+            print("SELF_STOP:", r.status, f"{org}/{project}/{group}")
+            return r.status in (200, 202)
+    except Exception:
+        print("SELF_STOP_FAIL:")
+        traceback.print_exc()
+        return False
 
 
 def main():
@@ -308,9 +355,11 @@ def main():
 
 
 if __name__ == "__main__":
+    fatal = False
     try:
         main()
     except Exception:
+        fatal = True
         print("FATAL:")
         traceback.print_exc()
         _telegram_text(
@@ -320,6 +369,19 @@ if __name__ == "__main__":
         )
     if os.environ.get("EXIT_AFTER_DONE") == "1":
         raise SystemExit(0)
+    # Self-stop: on success the group stops and billing ends; the API
+    # terminates this container, so exiting right away is safe and also
+    # prevents a restart-loop re-send if the stop lands first.
+    if _salad_self_stop():
+        print("SELF_STOP_OK: exiting")
+        raise SystemExit(0)
+    _telegram_text(
+        (os.environ.get("BOT_TOKEN") or "").strip(),
+        (os.environ.get("CHAT_ID") or "").strip(),
+        ("FATAL run" if fatal else "DONE")
+        + ": self-stop unavailable/failed - stop the Salad container "
+        "group manually to end billing.",
+    )
     print("DONE_SLEEP: work finished; stop the container group to end billing")
     while True:
         time.sleep(3600)
