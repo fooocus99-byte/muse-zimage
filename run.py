@@ -21,6 +21,15 @@
 #                           included in each photo caption / PNG metadata)
 #   WIDTH / HEIGHT          full-phase size, default 768x1024
 #   MODEL_REPO              default dimitribarbot/Z-Image-Turbo-BF16
+#   ALT_TRANSFORMER_URL     optional: URL of a single-file transformer
+#                           safetensors (e.g. a Civitai Z-Image Turbo
+#                           finetune). When set, it replaces the base
+#                           repo's transformer; text encoder / VAE /
+#                           scheduler / tokenizer still come from
+#                           MODEL_REPO, assembled locally at startup.
+#   CIVITAI_TOKEN           optional Civitai API key, appended to the
+#                           download URL when it points at civitai
+#                           (portal-only secret, never logged)
 #   STEPS                   default 9
 #   BOT_TOKEN / CHAT_ID     Telegram delivery (optional; skipped if unset)
 #   EXIT_AFTER_DONE=1       exit after DONE instead of sleeping
@@ -42,6 +51,7 @@
 import functools
 import json
 import os
+import shutil
 import time
 import traceback
 import urllib.request
@@ -226,6 +236,86 @@ def _salad_self_stop():
     return False
 
 
+def _download_file(url, dst, tries=3):
+    last = None
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "Mozilla/5.0"}
+            )
+            with urllib.request.urlopen(req, timeout=180) as r, open(dst, "wb") as f:
+                shutil.copyfileobj(r, f, length=1024 * 1024)
+            return Path(dst).stat().st_size
+        except Exception as e:
+            last = e
+            print(f"ALT_DL retry {i + 1}: {type(e).__name__}: {e}")
+            time.sleep(15)
+    raise RuntimeError(f"alt transformer download failed: {last}")
+
+
+def _prepare_alt_model(repo, url):
+    """Download a single-file transformer safetensors (e.g. a Civitai
+    Z-Image Turbo finetune), assemble a full diffusers tree with the
+    base repo's remaining components, and return the local directory
+    to load. Raises on unrecognised key formats so failures surface as
+    a Telegram traceback instead of silently loading random weights."""
+    token = (os.environ.get("CIVITAI_TOKEN") or "").strip()
+    if token and "civitai" in url and "token=" not in url:
+        url += ("&" if "?" in url else "?") + "token=" + token
+    dst = "/tmp/alt_transformer.safetensors"
+    t0 = time.time()
+    size = _download_file(url, dst)
+    print(f"ALT_DL_OK: {size / 2**30:.2f} GiB in {time.time() - t0:.0f}s")
+
+    # Key-format check: diffusers ZImageTransformer2DModel keys are
+    # unprefixed ("layers.0...", "x_embedder...", "all_final_layer...").
+    # ComfyUI-style exports may carry one uniform prefix; strip it.
+    from safetensors import safe_open
+    with safe_open(dst, framework="pt") as f:
+        keys = list(f.keys())
+    print(f"ALT_KEYS: {len(keys)} | first: {keys[0] if keys else '-'}")
+    prefix = ""
+    for p in ("model.diffusion_model.", "diffusion_model.", "model."):
+        if keys and all(k.startswith(p) for k in keys):
+            prefix = p
+            break
+    fixed = dst
+    if prefix:
+        from safetensors.torch import load_file, save_file
+        sd = load_file(dst)
+        sd = {k[len(prefix):]: v for k, v in sd.items()}
+        fixed = "/tmp/alt_transformer_fixed.safetensors"
+        save_file(sd, fixed, metadata={"format": "pt"})
+        print(f"ALT_KEYS_PREFIX_STRIPPED: {prefix}")
+    elif not any(
+        k.startswith(("layers.", "x_embedder.", "all_final_layer."))
+        for k in keys
+    ):
+        raise RuntimeError(f"unrecognised transformer key format: {keys[:3]}")
+
+    from huggingface_hub import snapshot_download
+    snap = snapshot_download(
+        repo,
+        max_workers=2,
+        allow_patterns=[
+            "model_index.json",
+            "scheduler/*",
+            "text_encoder/*",
+            "tokenizer/*",
+            "vae/*",
+            "transformer/config.json",
+        ],
+    )
+    asm = Path("/tmp/assembled_model")
+    if asm.exists():
+        shutil.rmtree(asm)
+    shutil.copytree(snap, asm)
+    target = asm / "transformer" / "diffusion_pytorch_model.safetensors"
+    shutil.copy(fixed, target)
+    print(f"ALT_MODEL_ASSEMBLED: {asm}")
+    return str(asm)
+
+
 def main():
     import torch
     from diffusers import ZImagePipeline
@@ -323,7 +413,10 @@ def main():
                 os.environ.get("MODEL_LOCAL_DIR") or "/models/zimage-turbo"
             ).strip()
             src = repo
-            if local_dir and Path(local_dir).is_dir() and any(Path(local_dir).iterdir()):
+            alt_url = (os.environ.get("ALT_TRANSFORMER_URL") or "").strip()
+            if alt_url:
+                src = _prepare_alt_model(repo, alt_url)
+            elif local_dir and Path(local_dir).is_dir() and any(Path(local_dir).iterdir()):
                 src = local_dir
                 print(f"LOCAL_MODEL: {local_dir}")
             else:
