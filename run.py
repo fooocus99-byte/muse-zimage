@@ -251,7 +251,13 @@ def _download_file(url, dst, tries=3):
             )
             with urllib.request.urlopen(req, timeout=180) as r, open(dst, "wb") as f:
                 shutil.copyfileobj(r, f, length=1024 * 1024)
-            return Path(dst).stat().st_size
+            size = Path(dst).stat().st_size
+            expected = r.headers.get("Content-Length")
+            if expected is not None and size != int(expected):
+                raise IOError(
+                    f"truncated download: got {size}, expected {expected}"
+                )
+            return size
         except Exception as e:
             last = e
             print(f"ALT_DL retry {i + 1}: {type(e).__name__}: {e}")
@@ -354,8 +360,38 @@ def _prepare_alt_model(repo, url):
             "tokenizer/*",
             "vae/*",
             "transformer/config.json",
+            "transformer/diffusion_pytorch_model.safetensors.index.json",
         ],
     )
+    # Completeness check: the alt file must cover every tensor the
+    # base transformer defines. A shortfall leaves the missing
+    # parameters on the meta device, which only explodes later at
+    # pipe.to("cuda") with a cryptic NotImplementedError (seen live
+    # 2026-12-04) -- fail here instead, with the missing names.
+    index_path = (
+        Path(snap)
+        / "transformer"
+        / "diffusion_pytorch_model.safetensors.index.json"
+    )
+    if index_path.is_file():
+        expected = set(
+            json.loads(index_path.read_text()).get("weight_map", {}).keys()
+        )
+        with safe_open(fixed, framework="pt") as f:
+            have = set(f.keys())
+        missing = sorted(expected - have)
+        extra = sorted(have - expected)
+        print(
+            f"ALT_KEY_COVERAGE: expected {len(expected)}, have {len(have)}, "
+            f"missing {len(missing)}, extra {len(extra)}"
+        )
+        if missing:
+            raise RuntimeError(
+                f"alt transformer is missing {len(missing)} tensors, "
+                f"first: {missing[:8]}"
+            )
+        if extra:
+            print(f"ALT_KEY_EXTRA (ignored): {extra[:8]}")
     asm = Path("/tmp/assembled_model")
     if asm.exists():
         shutil.rmtree(asm)
