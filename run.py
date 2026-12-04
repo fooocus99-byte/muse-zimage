@@ -439,6 +439,15 @@ def _prepare_alt_model(repo, url):
     if asm.exists():
         shutil.rmtree(asm)
     shutil.copytree(snap, asm)
+    # The base repo's shard index was fetched only for the coverage
+    # check above. If it stays in the assembled tree, diffusers looks
+    # for the base model's sharded files instead of our single file
+    # (FileNotFoundError, seen live 2026-12-04) -- remove it.
+    stale_index = (
+        asm / "transformer" / "diffusion_pytorch_model.safetensors.index.json"
+    )
+    if stale_index.is_file():
+        stale_index.unlink()
     target = asm / "transformer" / "diffusion_pytorch_model.safetensors"
     shutil.copy(fixed, target)
     print(f"ALT_MODEL_ASSEMBLED: {asm}")
