@@ -311,6 +311,41 @@ def _apply_loras(pipe):
     print(f"LORA_ACTIVE: {list(zip(names, scales))}")
 
 
+def _convert_comfyui_sd(sd):
+    """Convert a ComfyUI-format Z-Image state dict to diffusers key
+    names. ComfyUI (NextDiT) differences vs diffusers, verified
+    against the base repo's 521-key index (the ComfyUI file is short
+    exactly 210 keys = 34 attention blocks x 6 + embedder/final 6):
+      x_embedder.*            -> all_x_embedder.2-1.*
+      final_layer.*           -> all_final_layer.2-1.*
+      attention.qkv.*         -> split in 3 -> attention.to_q/to_k/to_v.*
+      attention.out.*         -> attention.to_out.0.*
+      attention.q_norm.*      -> attention.norm_q.*
+      attention.k_norm.*      -> attention.norm_k.*
+    Everything else (layers/feed_forward w1-w3, refiners, t_embedder,
+    cap_embedder, pad tokens) already matches 1:1."""
+    out = {}
+    for k, v in sd.items():
+        nk = k
+        if nk.startswith("x_embedder."):
+            nk = "all_x_embedder.2-1." + nk[len("x_embedder."):]
+        elif nk.startswith("final_layer."):
+            nk = "all_final_layer.2-1." + nk[len("final_layer."):]
+        if ".attention.qkv." in nk:
+            stem = nk.split(".attention.qkv.")[0] + ".attention."
+            suffix = nk.rsplit(".", 1)[-1]
+            for name, part in zip(
+                ("to_q", "to_k", "to_v"), v.chunk(3, dim=0)
+            ):
+                out[f"{stem}{name}.{suffix}"] = part.contiguous()
+            continue
+        nk = nk.replace(".attention.out.", ".attention.to_out.0.")
+        nk = nk.replace(".attention.q_norm.", ".attention.norm_q.")
+        nk = nk.replace(".attention.k_norm.", ".attention.norm_k.")
+        out[nk] = v
+    return out
+
+
 def _prepare_alt_model(repo, url):
     """Download a single-file transformer safetensors (e.g. a Civitai
     Z-Image Turbo finetune), assemble a full diffusers tree with the
@@ -335,14 +370,22 @@ def _prepare_alt_model(repo, url):
         if keys and all(k.startswith(p) for k in keys):
             prefix = p
             break
+    bare = [k[len(prefix):] for k in keys] if prefix else keys
+    comfyui = any(".attention.qkv." in k for k in bare) or any(
+        k.startswith(("x_embedder.", "final_layer.")) for k in bare
+    )
     fixed = dst
-    if prefix:
+    if prefix or comfyui:
         from safetensors.torch import load_file, save_file
         sd = load_file(dst)
-        sd = {k[len(prefix):]: v for k, v in sd.items()}
+        if prefix:
+            sd = {k[len(prefix):]: v for k, v in sd.items()}
+            print(f"ALT_KEYS_PREFIX_STRIPPED: {prefix}")
+        if comfyui:
+            sd = _convert_comfyui_sd(sd)
+            print(f"ALT_KEYS_COMFYUI_CONVERTED: {len(sd)} keys")
         fixed = "/tmp/alt_transformer_fixed.safetensors"
         save_file(sd, fixed, metadata={"format": "pt"})
-        print(f"ALT_KEYS_PREFIX_STRIPPED: {prefix}")
     elif not any(
         k.startswith(("layers.", "x_embedder.", "all_final_layer."))
         for k in keys
