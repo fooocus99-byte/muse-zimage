@@ -1,0 +1,37 @@
+# SaladCloud container image with the Z-Image Turbo weights BAKED IN.
+# Same base and dependency spec as the regular Dockerfile; the only
+# difference is that the model snapshot (~17GB) is downloaded at build
+# time into /models/zimage-turbo, so containers start without any
+# Hugging Face download (faster, no HF outage/flakiness exposure, and
+# the weights are backed up in GHCR with the image itself).
+# run.py loads from MODEL_LOCAL_DIR when it exists and falls back to
+# downloading MODEL_REPO otherwise, so this image still honours a
+# MODEL_REPO override for emergencies.
+# To change the model later: rebuild with a different MODEL_REPO build
+# arg, push, and point the container group at the new digest. Old
+# digests stay in GHCR, so rollback is just swapping the digest back.
+FROM docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+
+ENV PYTHONUNBUFFERED=1 \
+    HF_HUB_DISABLE_XET=1 \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    HF_HOME=/tmp/hf_cache \
+    MODEL_LOCAL_DIR=/models/zimage-turbo
+
+# Same dependency spec as the verified Modal port
+# (torch 2.6.0 already provided by the base image).
+RUN pip install --no-cache-dir \
+    "diffusers>=0.37.0" \
+    "transformers>=4.57.0,<5.0.0" \
+    "jinja2>=3.1.6" \
+    "accelerate>=1.1.0" \
+    "safetensors>=0.4.5" \
+    "Pillow>=10.4.0"
+
+ARG MODEL_REPO=dimitribarbot/Z-Image-Turbo-BF16
+RUN python -c "from huggingface_hub import snapshot_download; snapshot_download('${MODEL_REPO}', local_dir='/models/zimage-turbo')"
+
+WORKDIR /app
+COPY run.py /app/run.py
+
+CMD ["python", "/app/run.py"]
