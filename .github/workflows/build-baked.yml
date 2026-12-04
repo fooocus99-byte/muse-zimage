@@ -1,0 +1,47 @@
+name: build-image-baked
+
+# Manual only: builds the weights-baked image and pushes it under the
+# "baked" tag, leaving "latest" (the download-at-start image) untouched.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The baked image needs ~17GB of weights on top of the base
+      # image; reclaim the runner's preinstalled tooling first.
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: false
+          swap-storage: true
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (baked)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.baked
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/muse-zimage:baked
+          provenance: false
+          sbom: false
