@@ -136,10 +136,56 @@ def _telegram_text(token, chat_id, text):
     return ok
 
 
-def _salad_self_stop():
-    """Stop this worker's own container group via the Salad API.
+def _salad_group_url():
+    org = (os.environ.get("SALAD_ORG") or "fooocus99").strip()
+    project = (os.environ.get("SALAD_PROJECT") or "default").strip()
+    group = (os.environ.get("SALAD_GROUP") or "muse-zimage001").strip()
+    return (
+        "https://api.salad.com/api/public/organizations/"
+        f"{org}/projects/{project}/containers/{group}"
+    )
 
-    Returns True only when the API accepted the stop (HTTP 202).
+
+def _salad_group_status(key):
+    """GET the group and return its status string, or None if unknown."""
+    try:
+        req = urllib.request.Request(
+            _salad_group_url(),
+            method="GET",
+            headers={"Salad-Api-Key": key},
+        )
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        for candidate in (
+            data.get("status"),
+            (data.get("current_state") or {}).get("status"),
+            (data.get("state") or {}).get("status")
+            if isinstance(data.get("state"), dict)
+            else data.get("state"),
+        ):
+            if candidate:
+                return str(candidate)
+    except Exception:
+        print("SELF_STOP_STATUS_FAIL:")
+        traceback.print_exc()
+    return None
+
+
+def _salad_self_stop():
+    """Stop this worker's own container group via the Salad API, and
+    HOLD (stay alive) until the group actually reports "stopped".
+
+    v5 (2026-12-04): v4 exited as soon as the stop POST returned 202,
+    and Salad restarted the exiting container before the stop took
+    hold, so a whole extra generation cycle ran before the group
+    finally stopped (measured in the v4 live test). Holding the
+    process alive prevents that exit->restart race: the stop kills
+    this container itself once it propagates. The stop POST is
+    re-sent every ~2 minutes while holding; the group status is
+    polled every 30 seconds for up to 12 minutes.
+
+    Returns True when the group is confirmed stopped (or when this
+    process is killed by the stop itself, which simply never returns).
     The key value is never printed. Any failure returns False and the
     caller falls back to DONE_SLEEP plus a Telegram warning.
     """
@@ -147,27 +193,35 @@ def _salad_self_stop():
     if not key:
         print("SELF_STOP: skipped (SALAD_API_KEY not set)")
         return False
-    org = (os.environ.get("SALAD_ORG") or "fooocus99").strip()
-    project = (os.environ.get("SALAD_PROJECT") or "default").strip()
-    group = (os.environ.get("SALAD_GROUP") or "muse-zimage001").strip()
-    url = (
-        "https://api.salad.com/api/public/organizations/"
-        f"{org}/projects/{project}/containers/{group}/stop"
-    )
-    try:
-        req = urllib.request.Request(
-            url,
-            data=b"",
-            method="POST",
-            headers={"Salad-Api-Key": key, "Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=60) as r:
-            print("SELF_STOP:", r.status, f"{org}/{project}/{group}")
-            return r.status in (200, 202)
-    except Exception:
-        print("SELF_STOP_FAIL:")
-        traceback.print_exc()
-        return False
+    url = _salad_group_url() + "/stop"
+    deadline = time.time() + 12 * 60
+    last_post = 0.0
+    while time.time() < deadline:
+        if time.time() - last_post >= 120:
+            last_post = time.time()
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=b"",
+                    method="POST",
+                    headers={
+                        "Salad-Api-Key": key,
+                        "Content-Type": "application/json",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    print("SELF_STOP_POST:", r.status)
+            except Exception:
+                print("SELF_STOP_POST_FAIL:")
+                traceback.print_exc()
+        status = _salad_group_status(key)
+        print("SELF_STOP_STATUS:", status)
+        if status and status.lower() == "stopped":
+            print("SELF_STOP_CONFIRMED: group stopped")
+            return True
+        time.sleep(30)
+    print("SELF_STOP_TIMEOUT: group did not reach stopped in 12 min")
+    return False
 
 
 def main():
@@ -369,9 +423,10 @@ if __name__ == "__main__":
         )
     if os.environ.get("EXIT_AFTER_DONE") == "1":
         raise SystemExit(0)
-    # Self-stop: on success the group stops and billing ends; the API
-    # terminates this container, so exiting right away is safe and also
-    # prevents a restart-loop re-send if the stop lands first.
+    # Self-stop: _salad_self_stop() holds this process alive until the
+    # group is confirmed stopped (v5; exiting on the 202 alone let
+    # Salad restart the container and run an extra cycle). On True the
+    # group is already stopped, so exiting cannot restart anything.
     if _salad_self_stop():
         print("SELF_STOP_OK: exiting")
         raise SystemExit(0)
