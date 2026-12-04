@@ -295,21 +295,31 @@ def main():
     last_err = None
     for attempt in (1, 2):
         try:
-            t0 = time.time()
-            # Pre-download serially-ish (2 workers) before loading: every
-            # Salad failure so far died mid-"Fetching 18 files" under the
-            # default parallel download, and separating download from load
-            # shows which phase a traceback belongs to.
-            from huggingface_hub import snapshot_download
-            snapshot_download(repo, max_workers=2)
-            print(f"SNAPSHOT_OK: {repo} in {time.time() - t0:.0f}s")
+            # Baked-image mode: if the weights were baked into the image
+            # (Dockerfile.baked), load from the local directory and skip
+            # the Hugging Face download entirely. Otherwise fall back to
+            # downloading MODEL_REPO (the pre-download separates the
+            # download phase from the load phase in tracebacks: every
+            # early Salad failure died mid-"Fetching 18 files").
+            local_dir = (
+                os.environ.get("MODEL_LOCAL_DIR") or "/models/zimage-turbo"
+            ).strip()
+            src = repo
+            if local_dir and Path(local_dir).is_dir() and any(Path(local_dir).iterdir()):
+                src = local_dir
+                print(f"LOCAL_MODEL: {local_dir}")
+            else:
+                t0 = time.time()
+                from huggingface_hub import snapshot_download
+                snapshot_download(repo, max_workers=2)
+                print(f"SNAPSHOT_OK: {repo} in {time.time() - t0:.0f}s")
             t0 = time.time()
             pipe = ZImagePipeline.from_pretrained(
-                repo,
+                src,
                 torch_dtype=torch.bfloat16,
                 low_cpu_mem_usage=True,
             )
-            print(f"LOAD_OK: {repo} in {time.time() - t0:.0f}s")
+            print(f"LOAD_OK: {src} in {time.time() - t0:.0f}s")
             last_err = None
             break
         except Exception as e:
