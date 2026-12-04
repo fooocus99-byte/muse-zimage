@@ -30,6 +30,12 @@
 #   CIVITAI_TOKEN           optional Civitai API key, appended to the
 #                           download URL when it points at civitai
 #                           (portal-only secret, never logged)
+#   LORA_URLS               optional comma-separated URLs of LoRA
+#                           safetensors files (e.g. Civitai download
+#                           URLs; CIVITAI_TOKEN is appended the same
+#                           way). Loaded in order as adapters.
+#   LORA_SCALES             optional comma-separated floats matching
+#                           LORA_URLS (default 1.0 each)
 #   STEPS                   default 9
 #   BOT_TOKEN / CHAT_ID     Telegram delivery (optional; skipped if unset)
 #   EXIT_AFTER_DONE=1       exit after DONE instead of sleeping
@@ -253,15 +259,59 @@ def _download_file(url, dst, tries=3):
     raise RuntimeError(f"alt transformer download failed: {last}")
 
 
+def _authed_url(url):
+    token = (os.environ.get("CIVITAI_TOKEN") or "").strip()
+    if token and "civitai" in url and "token=" not in url:
+        url += ("&" if "?" in url else "?") + "token=" + token
+    return url
+
+
+def _apply_loras(pipe):
+    """Download and attach the LoRAs listed in LORA_URLS (if any).
+    Runs inside the load retry loop, so an incompatible LoRA file
+    surfaces as a Telegram traceback instead of a silent bad image."""
+    urls = [
+        u.strip()
+        for u in (os.environ.get("LORA_URLS") or "").split(",")
+        if u.strip()
+    ]
+    if not urls:
+        return
+    scales_raw = [
+        s.strip()
+        for s in (os.environ.get("LORA_SCALES") or "").split(",")
+        if s.strip()
+    ]
+    scales = []
+    for i in range(len(urls)):
+        try:
+            scales.append(float(scales_raw[i]))
+        except (IndexError, ValueError):
+            scales.append(1.0)
+    names = []
+    for i, url in enumerate(urls):
+        name = f"lora{i}"
+        d = Path(f"/tmp/lora{i}")
+        d.mkdir(parents=True, exist_ok=True)
+        dst = d / "adapter.safetensors"
+        size = _download_file(_authed_url(url), str(dst))
+        print(f"LORA_DL_OK[{i}]: {size / 2**20:.0f} MiB")
+        pipe.load_lora_weights(
+            str(d), weight_name="adapter.safetensors", adapter_name=name
+        )
+        names.append(name)
+        print(f"LORA_LOADED[{i}]: scale {scales[i]}")
+    pipe.set_adapters(names, adapter_weights=scales)
+    print(f"LORA_ACTIVE: {list(zip(names, scales))}")
+
+
 def _prepare_alt_model(repo, url):
     """Download a single-file transformer safetensors (e.g. a Civitai
     Z-Image Turbo finetune), assemble a full diffusers tree with the
     base repo's remaining components, and return the local directory
     to load. Raises on unrecognised key formats so failures surface as
     a Telegram traceback instead of silently loading random weights."""
-    token = (os.environ.get("CIVITAI_TOKEN") or "").strip()
-    if token and "civitai" in url and "token=" not in url:
-        url += ("&" if "?" in url else "?") + "token=" + token
+    url = _authed_url(url)
     dst = "/tmp/alt_transformer.safetensors"
     t0 = time.time()
     size = _download_file(url, dst)
@@ -431,6 +481,7 @@ def main():
                 low_cpu_mem_usage=True,
             )
             print(f"LOAD_OK: {src} in {time.time() - t0:.0f}s")
+            _apply_loras(pipe)
             last_err = None
             break
         except Exception as e:
