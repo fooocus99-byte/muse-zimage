@@ -17,6 +17,8 @@
 #   PROMPT=<text>           single prompt rendered once per seed
 #   PROMPTS_JSON=<json list> per-image prompts, paired with seeds by index
 #   SEEDS=1001,1002,...     default [1001, 1002, 1003] in full phase
+#   SEEDS=random|random:N   N random seeds (drawn seeds are printed and
+#                           included in each photo caption / PNG metadata)
 #   WIDTH / HEIGHT          full-phase size, default 768x1024
 #   MODEL_REPO              default dimitribarbot/Z-Image-Turbo-BF16
 #   STEPS                   default 9
@@ -257,15 +259,31 @@ def main():
         single = os.environ.get("PROMPT") or (SMOKE_PROMPT if phase == "smoke" else "")
         prompts = [single] if single.strip() else []
 
-    seeds_raw = os.environ.get("SEEDS") or ""
+    seeds_raw = (os.environ.get("SEEDS") or "").strip()
     seeds = []
-    for part in seeds_raw.split(","):
-        part = part.strip()
-        if part:
+    if seeds_raw.lower().startswith("random"):
+        # SEEDS=random    -> one random seed per prompt
+        # SEEDS=random:N  -> N random seeds
+        import random as _random
+        _count = None
+        if ":" in seeds_raw:
             try:
-                seeds.append(int(part))
+                _count = int(seeds_raw.split(":", 1)[1])
             except ValueError:
-                pass
+                _count = None
+        if _count is None:
+            _count = len(prompts) if len(prompts) > 1 else 1
+        _rng = _random.SystemRandom()
+        seeds = [_rng.randrange(1, 2**31 - 1) for _ in range(max(1, _count))]
+        print(f"SEEDS: random x{len(seeds)} -> {seeds}")
+    else:
+        for part in seeds_raw.split(","):
+            part = part.strip()
+            if part:
+                try:
+                    seeds.append(int(part))
+                except ValueError:
+                    pass
 
     if phase == "smoke":
         width, height = 512, 768
